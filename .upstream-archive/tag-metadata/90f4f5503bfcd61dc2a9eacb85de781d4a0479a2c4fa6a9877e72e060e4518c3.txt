@@ -1,0 +1,6 @@
+Original tag name: v1.1.12-amd.2
+Original tag object: 470523ce2f84cc4e50baa994aed3a78a298063ac
+Original target commit: 470523ce2f84cc4e50baa994aed3a78a298063ac
+Original object type: commit
+
+Lightweight tag; the original target commit is recorded above.

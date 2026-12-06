@@ -1,0 +1,12 @@
+Original tag name: v1.1.11
+Original tag object: 2be773cf95d1cc60cfc07dff88318c166432e9b6
+Original target commit: 0ef11a7f9bc6d7fec6b21563cac09da3394b3fbc
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 0ef11a7f9bc6d7fec6b21563cac09da3394b3fbc
+type commit
+tag v1.1.11
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796571338 +0530
+
+LARP v1.1.11 - Windows (NVIDIA) + Linux/Proton [Stable] (Cache: NONE)

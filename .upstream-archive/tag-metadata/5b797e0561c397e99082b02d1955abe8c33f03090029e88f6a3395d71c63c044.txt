@@ -1,0 +1,12 @@
+Original tag name: v1.1.9
+Original tag object: 98840a5a2fb82b899fdd7f4586df02c6b1f5dc1f
+Original target commit: 1c44a1ed0d6e94662c7de22b6ff482c289af14d2
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 1c44a1ed0d6e94662c7de22b6ff482c289af14d2
+type commit
+tag v1.1.9
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796567155 +0530
+
+v1.1.9 - Windows (NVIDIA) + Linux/Proton [Stable]

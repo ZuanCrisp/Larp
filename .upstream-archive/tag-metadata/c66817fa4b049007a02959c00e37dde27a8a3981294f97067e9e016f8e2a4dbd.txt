@@ -1,0 +1,12 @@
+Original tag name: v1.1.11-amd
+Original tag object: e8aab03dcb07f62f14d0c87c011feab30c2760f0
+Original target commit: 2a5bc74724e7becfe6ea0d9b7078c6a382155840
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 2a5bc74724e7becfe6ea0d9b7078c6a382155840
+type commit
+tag v1.1.11-amd
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796572729 +0530
+
+LARP v1.1.11-amd - Windows (AMD Radeon) [Pre-release Test]

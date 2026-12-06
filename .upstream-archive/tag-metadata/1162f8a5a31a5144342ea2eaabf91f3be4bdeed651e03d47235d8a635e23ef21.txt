@@ -1,0 +1,12 @@
+Original tag name: v1.1.8-amd
+Original tag object: 1678b39b23a03b2f357b6a7dbe4cd7f744ec1d5e
+Original target commit: 0e95de67d2aa098af19407dfe497feca6faa9311
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 0e95de67d2aa098af19407dfe497feca6faa9311
+type commit
+tag v1.1.8-amd
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796559064 +0530
+
+v1.1.8 - AMD Radeon [Test]

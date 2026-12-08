@@ -1,0 +1,6 @@
+Original tag name: v1.3.0-amd-rc.2
+Original tag object: 551cf8eccd1b4084f98dcdef398c7e802f85d457
+Original target commit: 551cf8eccd1b4084f98dcdef398c7e802f85d457
+Original object type: commit
+
+Lightweight tag; the original target commit is recorded above.

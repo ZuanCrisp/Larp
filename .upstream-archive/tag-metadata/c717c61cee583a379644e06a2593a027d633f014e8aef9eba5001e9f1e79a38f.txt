@@ -1,0 +1,6 @@
+Original tag name: v1.2.6-linux-rc.2
+Original tag object: 7531692b4a9f5af73311c6f89a891a54cb6a4164
+Original target commit: 7531692b4a9f5af73311c6f89a891a54cb6a4164
+Original object type: commit
+
+Lightweight tag; the original target commit is recorded above.

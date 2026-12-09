@@ -1,0 +1,12 @@
+Original tag name: v1.3.1-amd-rc.2
+Original tag object: cb96e47afb98c50f32ae8c386e429cc2172a9317
+Original target commit: 064df784744648071abf5e3f930c2f73c9651f22
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 064df784744648071abf5e3f930c2f73c9651f22
+type commit
+tag v1.3.1-amd-rc.2
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796829001 +0530
+
+LarpCity v1.3.1-amd-rc.2

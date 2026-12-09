@@ -1,0 +1,12 @@
+Original tag name: v1.3.1-arc-rc.1
+Original tag object: 07b6d8c7d40c4f77c28f43dcee4af023f91b2ece
+Original target commit: b9256fbd56d50f17bf4a1796e7858d636d38fedb
+Original object type: tag
+
+--- Original annotated tag object body ---
+object b9256fbd56d50f17bf4a1796e7858d636d38fedb
+type commit
+tag v1.3.1-arc-rc.1
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796813976 +0530
+
+LarpCity v1.3.1-arc-rc.1 (Windows Intel Arc, test)

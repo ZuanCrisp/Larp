@@ -1,0 +1,12 @@
+Original tag name: v1.3.1-rc.2
+Original tag object: e6b0e6f1f681473bc9c4cdcb324ea8a471b440b1
+Original target commit: 3c47b30bcefad3866e7e940af85f06a9c01335ea
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 3c47b30bcefad3866e7e940af85f06a9c01335ea
+type commit
+tag v1.3.1-rc.2
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796828997 +0530
+
+LarpCity v1.3.1-rc.2

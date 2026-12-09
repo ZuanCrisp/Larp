@@ -1,0 +1,12 @@
+Original tag name: v1.3.1-arc-rc.2
+Original tag object: 7756b1250adb9b9d8d8ab15e68b1afca783bbc11
+Original target commit: 1c20dc23802b82f2aa2873623d3683844c9396be
+Original object type: tag
+
+--- Original annotated tag object body ---
+object 1c20dc23802b82f2aa2873623d3683844c9396be
+type commit
+tag v1.3.1-arc-rc.2
+tagger gamingwithhomie <gamingwithhomie@users.noreply.github.com> 1796829008 +0530
+
+LarpCity v1.3.1-arc-rc.2

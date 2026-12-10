@@ -1,0 +1,6 @@
+Original tag name: v1.3.1-arc-rc.4
+Original tag object: d9456f1cd78592b00ec58afac9780f6dd50b6af8
+Original target commit: d9456f1cd78592b00ec58afac9780f6dd50b6af8
+Original object type: commit
+
+Lightweight tag; the original target commit is recorded above.

@@ -1,0 +1,603 @@
+name: "Sync Upstream: LARP"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitsync-multi-source
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      DESTINATION_REPO: ${{ github.repository }}
+      # The destination-only PAT pushes branches/tags and manages releases.
+      GH_SYNC_ZUZU: ${{ secrets.GH_SYNC_ZUZU }}
+      GH_TOKEN: ${{ secrets.GH_SYNC_ZUZU }}
+      # Read-only token for the public upstream release API (higher rate limit than anonymous).
+      UPSTREAM_API_TOKEN: ${{ github.token }}
+      # One line per source: destination-branch|upstream-url|upstream-branch|label
+      SOURCES_SPEC: "larp-nvidia|https://github.com/larpcity/larp||LARP-NVIDIA"
+      PRIMARY_BRANCH: "larp-nvidia"
+      LATEST_FROM: "larp-nvidia"
+      TAGS_SYNC_ENABLED: "true"
+      TAGS_SYNC_RANGE: "1-ALL"
+      RELEASE_SYNC_RANGE: "1-ALL"
+      GIT_LFS_ENABLED: "true"
+      SYNC_WORKFLOW_FILE: ".github/workflows/upstream-sync.yml"
+      # LFS objects are moved explicitly; checkouts keep the small pointer files.
+      GIT_LFS_SKIP_SMUDGE: "1"
+      GIT_TERMINAL_PROMPT: "0"
+
+    steps:
+      - name: Validate credential and options
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_SYNC_ZUZU:-}" ]]; then
+            echo "::error::Missing GH_SYNC_ZUZU. Add the destination GitHub PAT with Contents: read/write and Workflows: read/write."
+            exit 1
+          fi
+          for FLAG in TAGS_SYNC_ENABLED GIT_LFS_ENABLED; do
+            VALUE="${!FLAG}"
+            case "${VALUE,,}" in
+              true|false) ;;
+              *) echo "::error::$FLAG must be true or false."; exit 1 ;;
+            esac
+          done
+          for RANGE in TAGS_SYNC_RANGE RELEASE_SYNC_RANGE; do
+            if [[ ! "${!RANGE}" =~ ^1-(ALL|[1-9][0-9]{0,6})$ ]]; then
+              echo "::error::$RANGE must be 1-N or 1-ALL (examples: 1-10, 1-ALL)."
+              exit 1
+            fi
+          done
+          if [[ -z "$(printf '%s\n' "$SOURCES_SPEC" | awk -F'|' -v b="$PRIMARY_BRANCH" '$1 == b')" ]]; then
+            echo "::error::PRIMARY_BRANCH '$PRIMARY_BRANCH' is not one of the sources."
+            exit 1
+          fi
+          echo "Sources:"
+          printf '%s\n' "$SOURCES_SPEC" | awk -F'|' '{ printf "  %-14s <= %s%s\n", $1, $2, ($3 != "" ? " @ " $3 : " @ upstream default") }'
+
+      - name: Checkout destination default branch
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_SYNC_ZUZU }}
+          # No host-wide github.com credential: upstream requests stay anonymous.
+          persist-credentials: false
+          fetch-depth: 0
+          lfs: false
+
+      - name: Prepare git and sync scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITSYNC_DIR="$RUNNER_TEMP/gitsync"
+          mkdir -p "$GITSYNC_DIR"
+          echo "GITSYNC_DIR=$GITSYNC_DIR" >> "$GITHUB_ENV"
+
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Scope the destination PAT to this destination repository only (with and without
+          # .git, which also covers its LFS endpoint). Upstream git and LFS stay anonymous.
+          DESTINATION_HTTP_URL="https://github.com/${DESTINATION_REPO}"
+          DESTINATION_AUTH_HEADER="Authorization: basic $(printf 'x-access-token:%s' "$GH_SYNC_ZUZU" | base64 | tr -d '\r\n')"
+          git config --local --replace-all "http.${DESTINATION_HTTP_URL}.extraheader" "$DESTINATION_AUTH_HEADER"
+          git config --local --replace-all "http.${DESTINATION_HTTP_URL}.git.extraheader" "$DESTINATION_AUTH_HEADER"
+          unset DESTINATION_AUTH_HEADER
+
+          CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+          if [[ "$CURRENT_BRANCH" != "$PRIMARY_BRANCH" ]]; then
+            echo "::warning::The destination default branch is '${CURRENT_BRANCH}', expected '${PRIMARY_BRANCH}'. Run GitSync-Larp.ps1 again to fix it."
+          fi
+          if [[ ! -f "$SYNC_WORKFLOW_FILE" ]]; then
+            echo "::error::'$SYNC_WORKFLOW_FILE' is missing from the default branch. Run GitSync-Larp.ps1 again to reinstall it."
+            exit 1
+          fi
+          cp "$SYNC_WORKFLOW_FILE" "$GITSYNC_DIR/workflow-backup.yml"
+
+          # ---------------------------------------------------------------- common.sh
+          cat > "$GITSYNC_DIR/common.sh" <<'GITSYNC_COMMON'
+          # Shared helpers, sourced by the sync scripts.
+          shopt -s inherit_errexit
+
+          # Reads one SOURCES_SPEC line into SRC_* variables and makes sure its git remote exists.
+          load_source() {
+            local line
+            line=$(printf '%s\n' "$SOURCES_SPEC" | awk -F'|' -v b="$1" '$1 == b { print; exit }')
+            if [[ -z "$line" ]]; then
+              echo "::error::Source branch '$1' is not configured." >&2
+              return 1
+            fi
+            IFS='|' read -r SRC_BRANCH SRC_URL SRC_UPSTREAM_BRANCH SRC_LABEL <<< "$line"
+            SRC_REMOTE="up-${SRC_BRANCH}"
+            SRC_TAG_PREFIX="${SRC_BRANCH}-"
+            SRC_TAG_NS="refs/upstream-tags/${SRC_BRANCH}"
+            SRC_SLUG=$(printf '%s' "$SRC_URL" | sed -E 's#^https?://github\.com/##; s#\.git$##; s#/+$##')
+            if [[ -z "$SRC_LABEL" ]]; then SRC_LABEL="${SRC_BRANCH^^}"; fi
+            if git remote get-url "$SRC_REMOTE" >/dev/null 2>&1; then
+              git remote set-url "$SRC_REMOTE" "$SRC_URL"
+            else
+              git remote add "$SRC_REMOTE" "$SRC_URL"
+            fi
+          }
+
+          # range_limit 1-ALL|1-N TOTAL -> how many items to take.
+          range_limit() {
+            local n
+            if [[ "$1" == "1-ALL" ]]; then printf '%s\n' "$2"; return 0; fi
+            n=${1#1-}
+            if (( n > $2 )); then n=$2; fi
+            printf '%s\n' "$n"
+          }
+
+          # Moves every upstream workflow out of .github/workflows so it can never run here.
+          archive_upstream_workflows() {
+            local repo_root="${1:-.}"
+            local workflow_root="$repo_root/.github/workflows"
+            [[ -d "$workflow_root" ]] || return 0
+            local archive_root="$repo_root/.upstream-archive/workflows"
+            local file relative destination
+            while IFS= read -r -d '' file; do
+              relative="${file#"$workflow_root"/}"
+              destination="$archive_root/$relative"
+              mkdir -p "$(dirname "$destination")"
+              mv -f -- "$file" "$destination"
+            done < <(find "$workflow_root" \( -type f -o -type l \) -print0)
+            rm -rf -- "$workflow_root"
+          }
+
+          # tag_push_source LOCAL_TAG_REF UPSTREAM_TAG [DESTINATION_TAG]
+          # Prints what to push: the exact upstream tag when its tree has no workflows, otherwise a
+          # deterministic commit with the workflows archived (reused when the destination has it).
+          tag_push_source() {
+            local tag_ref="$1" tag_name="$2" dest_tag="${3:-}"
+            local commit object type existing parent worktree meta date
+            object=$(git rev-parse "$tag_ref")
+            type=$(git cat-file -t "$tag_ref")
+            if ! commit=$(git rev-parse --verify --quiet "${tag_ref}^{commit}"); then
+              printf '%s\n' "$tag_ref"
+              return 0
+            fi
+            if ! git ls-tree -r --name-only "$commit" -- .github/workflows | grep -q .; then
+              printf '%s\n' "$tag_ref"
+              return 0
+            fi
+            if [[ -n "$dest_tag" ]] && existing=$(git rev-parse --verify --quiet "refs/tags/${dest_tag}^{commit}"); then
+              parent=$(git rev-parse --verify --quiet "${existing}^1" || true)
+              if [[ "$parent" == "$commit" && "$(git log -1 --format=%s "$existing")" == "Archive upstream workflows for tag ${tag_name}" ]]; then
+                printf '%s\n' "$existing"
+                return 0
+              fi
+            fi
+            worktree=$(mktemp -d)
+            git worktree add --quiet --detach "$worktree" "$commit" >&2
+            archive_upstream_workflows "$worktree"
+            meta="$worktree/.upstream-archive/tag-metadata/$(printf '%s' "$tag_name" | sha256sum | awk '{ print $1 }').txt"
+            mkdir -p "$(dirname "$meta")"
+            {
+              printf 'Original tag name: %s\n' "$tag_name"
+              printf 'Original tag object: %s\n' "$object"
+              printf 'Original target commit: %s\n' "$commit"
+              printf 'Original object type: %s\n\n' "$type"
+              if [[ "$type" == "tag" ]]; then
+                printf '%s\n' '--- Original annotated tag object body ---'
+                git cat-file -p "$tag_ref"
+              else
+                printf '%s\n' 'Lightweight tag; the original target commit is recorded above.'
+              fi
+            } > "$meta"
+            date=$(git show -s --format=%cI "$commit")
+            git -C "$worktree" add -A
+            GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" \
+              git -C "$worktree" commit -q -m "Archive upstream workflows for tag ${tag_name}" >&2
+            git -C "$worktree" rev-parse HEAD
+            git worktree remove --force "$worktree" >&2
+          }
+
+          # lfs_transfer REMOTE REF... : copies LFS objects reachable from the refs to the destination.
+          lfs_transfer() {
+            [[ "${GIT_LFS_ENABLED,,}" == "true" ]] || return 0
+            if ! git lfs version >/dev/null 2>&1; then
+              echo "::warning::Git LFS is enabled but git-lfs is not installed; LFS payloads were not transferred."
+              return 0
+            fi
+            local remote="$1" offset
+            shift
+            local refs=("$@")
+            for ((offset = 0; offset < ${#refs[@]}; offset += 50)); do
+              git lfs fetch --all "$remote" "${refs[@]:offset:50}"
+              git lfs push --all origin "${refs[@]:offset:50}"
+            done
+          }
+
+          # asset_dest_name ORIGINAL_NAME UPSTREAM_TAG BRANCH -> tidy, unique release asset name.
+          asset_dest_name() {
+            local name="$1" tag="$2" flavor="$3" core lname out
+            core="${tag#[vV]}"
+            lname="${name,,}"
+            if [[ "$lname" == "${flavor,,}_"* ]]; then
+              out="$name"
+            elif [[ -n "$core" && "$lname" == *"${core,,}"* ]]; then
+              out="${flavor}_${name}"
+            else
+              out="${flavor}_${tag}_${name}"
+            fi
+            # GitHub turns unusual characters into dots; do it first so re-runs match.
+            printf '%s' "$out" | sed -E 's/[^A-Za-z0-9._-]+/./g; s/[.]{2,}/./g; s/^[.]+//'
+          }
+
+          # api_get URL -> body on stdout. Returns 0 ok, 4 not found, 1 other failure.
+          api_get() {
+            local url="$1" attempt code delay retry_after body hdr
+            local auth=()
+            if [[ -n "${UPSTREAM_API_TOKEN:-}" ]]; then auth=(-H "Authorization: Bearer ${UPSTREAM_API_TOKEN}"); fi
+            body=$(mktemp) || return 1
+            hdr=$(mktemp) || return 1
+            for attempt in 1 2 3 4; do
+              code=$(curl -sS -L --connect-timeout 20 --max-time 120 -D "$hdr" -o "$body" -w '%{http_code}' \
+                -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H "User-Agent: gitsync-multi-source" "${auth[@]}" "$url") || code="000"
+              case "$code" in
+                2??) cat "$body"; rm -f "$body" "$hdr"; return 0 ;;
+                404) echo "::error::GitHub API ${url} -> HTTP 404" >&2; rm -f "$body" "$hdr"; return 4 ;;
+              esac
+              if [[ "$code" == "000" || "$code" == "429" || "$code" == 5?? ]] || \
+                 { [[ "$code" == "403" ]] && grep -Eqi 'rate limit|abuse' "$body"; }; then
+                if (( attempt < 4 )); then
+                  retry_after=$(awk 'tolower($1) == "retry-after:" { gsub("\r", "", $2); v = $2 } END { print v }' "$hdr")
+                  if [[ "$retry_after" =~ ^[0-9]+$ ]]; then delay=$retry_after; else delay=$(( 15 * attempt * attempt )); fi
+                  echo "GitHub API busy (HTTP ${code}); retry ${attempt}/3 in ${delay}s." >&2
+                  sleep "$delay"
+                  continue
+                fi
+              fi
+              break
+            done
+            echo "::error::GitHub API ${url} -> HTTP ${code}" >&2
+            head -c 600 "$body" >&2 || true
+            echo >&2
+            rm -f "$body" "$hdr"
+            return 1
+          }
+          GITSYNC_COMMON
+
+          # ---------------------------------------------------------------- sync-source.sh
+          cat > "$GITSYNC_DIR/sync-source.sh" <<'GITSYNC_SOURCE'
+          #!/usr/bin/env bash
+          # sync-source.sh BRANCH : mirrors one upstream branch (+ its tags) into one destination branch.
+          set -euo pipefail
+          source "$GITSYNC_DIR/common.sh"
+          load_source "$1"
+
+          if [[ -n "$SRC_UPSTREAM_BRANCH" ]]; then
+            UP_BRANCH="$SRC_UPSTREAM_BRANCH"
+          else
+            UP_BRANCH=$(git ls-remote --symref "$SRC_REMOTE" HEAD | awk '$1 == "ref:" && $3 == "HEAD" { sub("refs/heads/", "", $2); print $2; exit }')
+          fi
+          if [[ -z "$UP_BRANCH" ]]; then
+            echo "::error::Could not detect the default branch of ${SRC_SLUG}."
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --heads "$SRC_REMOTE" "refs/heads/${UP_BRANCH}" >/dev/null; then
+            echo "::error::Branch '${UP_BRANCH}' does not exist in ${SRC_SLUG}."
+            exit 1
+          fi
+          echo "Source      : ${SRC_SLUG} @ ${UP_BRANCH}"
+          echo "Destination : ${DESTINATION_REPO} @ ${SRC_BRANCH}"
+
+          UP_REF="refs/remotes/${SRC_REMOTE}/${UP_BRANCH}"
+          git fetch --no-tags --force "$SRC_REMOTE" "+refs/heads/${UP_BRANCH}:${UP_REF}"
+          SOURCE_DATE=$(git show -s --format=%cI "$UP_REF")
+          git checkout -q -f -B "$SRC_BRANCH" "$UP_REF"
+          git clean -ffdq
+          archive_upstream_workflows .
+          COMMIT_MESSAGE="Archive upstream workflows [skip ci]"
+          if [[ "$SRC_BRANCH" == "$PRIMARY_BRANCH" ]]; then
+            mkdir -p "$(dirname "$SYNC_WORKFLOW_FILE")"
+            cp "$GITSYNC_DIR/workflow-backup.yml" "$SYNC_WORKFLOW_FILE"
+            COMMIT_MESSAGE="Archive upstream workflows and keep GitSync automation [skip ci]"
+          fi
+          git add -A
+          if ! git diff --cached --quiet; then
+            GIT_AUTHOR_DATE="$SOURCE_DATE" GIT_COMMITTER_DATE="$SOURCE_DATE" git commit -q -m "$COMMIT_MESSAGE"
+          fi
+          git push --force origin "HEAD:refs/heads/${SRC_BRANCH}"
+          echo "Branch ${SRC_BRANCH} = ${SRC_SLUG}@${UP_BRANCH} ($(git rev-parse --short "$UP_REF") + archive commit)"
+
+          LFS_REFS=("$UP_REF")
+          if [[ "${TAGS_SYNC_ENABLED,,}" == "true" ]]; then
+            mapfile -t ALL_TAGS < <(git ls-remote --tags --refs "$SRC_REMOTE" | awk '{ sub(/^refs\/tags\//, "", $2); print $2 }' | LC_ALL=C sort -V -r)
+            LIMIT=$(range_limit "$TAGS_SYNC_RANGE" "${#ALL_TAGS[@]}")
+            SELECTED=("${ALL_TAGS[@]:0:LIMIT}")
+            echo "Tags        : ${#SELECTED[@]} of ${#ALL_TAGS[@]} (range ${TAGS_SYNC_RANGE}), pushed as ${SRC_TAG_PREFIX}<tag>"
+            FETCH=()
+            for TAG in "${SELECTED[@]}"; do FETCH+=("+refs/tags/${TAG}:${SRC_TAG_NS}/${TAG}"); done
+            for ((OFFSET = 0; OFFSET < ${#FETCH[@]}; OFFSET += 100)); do
+              git fetch --no-tags --force "$SRC_REMOTE" "${FETCH[@]:OFFSET:100}"
+            done
+            PUSH=()
+            SANITIZED=0
+            for TAG in "${SELECTED[@]}"; do
+              DEST_TAG="${SRC_TAG_PREFIX}${TAG}"
+              if ! git check-ref-format "refs/tags/${DEST_TAG}"; then
+                echo "::warning::Skipping tag with an invalid destination name: ${DEST_TAG}"
+                continue
+              fi
+              PUSH_SOURCE=$(tag_push_source "${SRC_TAG_NS}/${TAG}" "$TAG" "$DEST_TAG")
+              if [[ "$PUSH_SOURCE" != "${SRC_TAG_NS}/${TAG}" ]]; then SANITIZED=$((SANITIZED + 1)); fi
+              PUSH+=("${PUSH_SOURCE}:refs/tags/${DEST_TAG}")
+              if git rev-parse --verify --quiet "${SRC_TAG_NS}/${TAG}^{commit}" >/dev/null; then
+                LFS_REFS+=("${SRC_TAG_NS}/${TAG}")
+              fi
+            done
+            for ((OFFSET = 0; OFFSET < ${#PUSH[@]}; OFFSET += 100)); do
+              git push --force origin "${PUSH[@]:OFFSET:100}"
+            done
+            echo "Tags pushed : ${#PUSH[@]} (${SANITIZED} with upstream workflows archived)"
+          else
+            echo "Ordinary tag sync is off; release tags are handled in the release step."
+          fi
+
+          lfs_transfer "$SRC_REMOTE" "${LFS_REFS[@]}"
+          echo "Done: ${SRC_BRANCH}"
+          GITSYNC_SOURCE
+
+          # ---------------------------------------------------------------- sync-one-release.sh
+          cat > "$GITSYNC_DIR/sync-one-release.sh" <<'GITSYNC_ONE_RELEASE'
+          #!/usr/bin/env bash
+          # sync-one-release.sh ITEM_JSON : mirrors one upstream release (tag, notes, assets).
+          set -euo pipefail
+          source "$GITSYNC_DIR/common.sh"
+          ITEM="$1"
+          load_source "$(jq -r '.src' "$ITEM")"
+
+          UP_TAG=$(jq -r '.tag // empty' "$ITEM")
+          if [[ -z "$UP_TAG" ]]; then echo "Release without a tag; skipped."; exit 0; fi
+          DEST_TAG="${SRC_TAG_PREFIX}${UP_TAG}"
+          if ! git check-ref-format "refs/tags/${DEST_TAG}"; then
+            echo "::error::Invalid destination tag name: ${DEST_TAG}"
+            exit 1
+          fi
+          UP_TITLE=$(jq -r '.name' "$ITEM")
+          if [[ -z "$UP_TITLE" ]]; then UP_TITLE="$UP_TAG"; fi
+          TITLE="[${SRC_LABEL}] ${UP_TITLE}"
+          PRERELEASE=$(jq -r '.prerelease' "$ITEM")
+          echo "${SRC_SLUG} ${UP_TAG}  ->  ${DEST_TAG}"
+
+          TEMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TEMP_DIR"' EXIT
+          ASSET_DIR="$TEMP_DIR/assets"
+          mkdir -p "$ASSET_DIR"
+
+          # 1) The release tag must exist on the destination first.
+          if grep -Fxq -- "$DEST_TAG" "$DEST_TAGS_FILE"; then
+            echo "  tag ${DEST_TAG} already on destination"
+          else
+            LOCAL_REF="${SRC_TAG_NS}/${UP_TAG}"
+            git fetch --no-tags --force "$SRC_REMOTE" "+refs/tags/${UP_TAG}:${LOCAL_REF}"
+            PUSH_SOURCE=$(tag_push_source "$LOCAL_REF" "$UP_TAG" "$DEST_TAG")
+            git push --force origin "${PUSH_SOURCE}:refs/tags/${DEST_TAG}"
+            printf '%s\n' "$DEST_TAG" >> "$DEST_TAGS_FILE"
+            if git rev-parse --verify --quiet "${LOCAL_REF}^{commit}" >/dev/null; then
+              lfs_transfer "$SRC_REMOTE" "$LOCAL_REF"
+            fi
+            echo "  tag ${DEST_TAG} pushed"
+          fi
+
+          # 2) Notes: a one-line header that says where it came from, then the upstream notes.
+          NOTES="$TEMP_DIR/notes.md"
+          UP_BODY=$(jq -r '.body' "$ITEM" | tr -d '\r')
+          {
+            printf '> **%s** | branch `%s` | mirrored from [%s@%s](%s)\n\n' \
+              "$SRC_LABEL" "$SRC_BRANCH" "$SRC_SLUG" "$UP_TAG" "$(jq -r '.url' "$ITEM")"
+            if [[ -n "$UP_BODY" ]]; then printf '%s\n' "$UP_BODY"; else printf '%s\n' '_No release notes upstream._'; fi
+          } > "$NOTES"
+
+          # 3) What the destination already has.
+          EXISTING=$(jq -c -s --arg t "$DEST_TAG" 'map(select(.tag_name == $t)) | first // empty' "$DEST_RELEASES_FILE")
+          EXISTING_ASSETS=""
+          if [[ -n "$EXISTING" ]]; then EXISTING_ASSETS=$(jq -r '.assets[]' <<< "$EXISTING"); fi
+
+          # 4) Download only assets that are not on the destination yet, under tidy names.
+          DOWNLOADED=0
+          SKIPPED=0
+          INDEX=0
+          while IFS= read -r ASSET; do
+            [[ -z "$ASSET" ]] && continue
+            INDEX=$((INDEX + 1))
+            NAME=$(jq -r '.name' <<< "$ASSET")
+            URL=$(jq -r '.url' <<< "$ASSET")
+            DEST_NAME=$(asset_dest_name "$NAME" "$UP_TAG" "$SRC_BRANCH")
+            if [[ -z "$DEST_NAME" ]]; then DEST_NAME="${SRC_BRANCH}_${UP_TAG}_asset-${INDEX}"; fi
+            if [[ -n "$EXISTING_ASSETS" ]] && grep -Fxq -- "$DEST_NAME" <<< "$EXISTING_ASSETS"; then
+              SKIPPED=$((SKIPPED + 1))
+              continue
+            fi
+            if [[ -e "$ASSET_DIR/$DEST_NAME" ]]; then DEST_NAME="${INDEX}-${DEST_NAME}"; fi
+            echo "  + ${NAME}  ->  ${DEST_NAME}"
+            curl -fsSL --connect-timeout 20 --max-time 1800 --retry 4 --retry-all-errors --retry-delay 3 \
+              -o "$ASSET_DIR/$DEST_NAME" "$URL"
+            if [[ ! -s "$ASSET_DIR/$DEST_NAME" ]]; then
+              echo "::error::Downloaded asset is empty: ${NAME} (${URL})"
+              exit 1
+            fi
+            DOWNLOADED=$((DOWNLOADED + 1))
+          done < <(jq -c '.assets[]' "$ITEM")
+
+          # Checksums only when every asset of this release was downloaded in this run.
+          CHECKSUM_NAME=$(asset_dest_name "SHA256SUMS.txt" "$UP_TAG" "$SRC_BRANCH")
+          if (( DOWNLOADED > 0 && SKIPPED == 0 )) && ! grep -Fxq -- "$CHECKSUM_NAME" <<< "$EXISTING_ASSETS"; then
+            ( cd "$ASSET_DIR" && sha256sum -- * ) > "$TEMP_DIR/$CHECKSUM_NAME"
+            mv "$TEMP_DIR/$CHECKSUM_NAME" "$ASSET_DIR/$CHECKSUM_NAME"
+          fi
+
+          # 5) Create or update the release (only when something changed), then upload.
+          if [[ -z "$EXISTING" ]]; then
+            ARGS=(release create "$DEST_TAG" --repo "$DESTINATION_REPO" --title "$TITLE" --notes-file "$NOTES" --verify-tag --latest=false)
+            if [[ "$PRERELEASE" == "true" ]]; then ARGS+=(--prerelease); fi
+            gh "${ARGS[@]}" >/dev/null
+            echo "  release created"
+            sleep 1
+          else
+            OLD_TITLE=$(jq -r '.name // ""' <<< "$EXISTING")
+            OLD_PRERELEASE=$(jq -r '.prerelease' <<< "$EXISTING")
+            OLD_BODY=$(jq -r '.body // ""' <<< "$EXISTING" | tr -d '\r')
+            NEW_BODY=$(cat "$NOTES")
+            if [[ "$OLD_TITLE" != "$TITLE" || "$OLD_PRERELEASE" != "$PRERELEASE" || "$OLD_BODY" != "$NEW_BODY" ]]; then
+              gh release edit "$DEST_TAG" --repo "$DESTINATION_REPO" --title "$TITLE" --notes-file "$NOTES" --prerelease="$PRERELEASE" >/dev/null
+              echo "  release updated"
+              sleep 1
+            fi
+          fi
+          shopt -s nullglob
+          FILES=("$ASSET_DIR"/*)
+          if (( ${#FILES[@]} > 0 )); then
+            gh release upload "$DEST_TAG" "${FILES[@]}" --repo "$DESTINATION_REPO" --clobber
+            sleep 1
+          fi
+          echo "  assets: ${DOWNLOADED} new, ${SKIPPED} already there"
+          GITSYNC_ONE_RELEASE
+
+          # ---------------------------------------------------------------- sync-releases.sh
+          cat > "$GITSYNC_DIR/sync-releases.sh" <<'GITSYNC_RELEASES'
+          #!/usr/bin/env bash
+          # sync-releases.sh : collects the releases of every source and mirrors them oldest-first,
+          # so the destination Releases page follows upstream publication order.
+          set -euo pipefail
+          source "$GITSYNC_DIR/common.sh"
+
+          WORK="$RUNNER_TEMP/gitsync-releases"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/items"
+          export DEST_TAGS_FILE="$WORK/destination-tags.txt"
+          export DEST_RELEASES_FILE="$WORK/destination-releases.jsonl"
+          : > "$WORK/all.jsonl"
+          FAILED=0
+          LATEST_DEST_TAG=""
+
+          while IFS= read -r BRANCH; do
+            [[ -z "$BRANCH" ]] && continue
+            load_source "$BRANCH"
+            echo "Collecting releases: ${SRC_SLUG} -> ${SRC_BRANCH}"
+            : > "$WORK/source.jsonl"
+            PAGE=1
+            READ_OK=true
+            while true; do
+              if ! api_get "https://api.github.com/repos/${SRC_SLUG}/releases?per_page=100&page=${PAGE}" > "$WORK/page.json"; then
+                READ_OK=false
+                break
+              fi
+              if [[ "$(jq 'length' "$WORK/page.json")" == "0" ]]; then break; fi
+              jq -c --arg src "$BRANCH" '.[] | select(.draft != true) | {
+                  src: $src, tag: .tag_name, name: (.name // ""), body: (.body // ""),
+                  prerelease: (.prerelease == true), published: (.published_at // .created_at // ""),
+                  url: .html_url, assets: [(.assets // [])[] | {name, url: .browser_download_url}]
+                }' "$WORK/page.json" >> "$WORK/source.jsonl"
+              PAGE=$((PAGE + 1))
+              if (( PAGE > 50 )); then break; fi
+            done
+            if [[ "$READ_OK" != true ]]; then
+              echo "::error::Could not read the releases of ${SRC_SLUG}; this source is skipped this run."
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+            TOTAL=$(wc -l < "$WORK/source.jsonl" | tr -d ' ')
+            LIMIT=$(range_limit "$RELEASE_SYNC_RANGE" "$TOTAL")
+            jq -s -c --argjson n "$LIMIT" 'sort_by(.published) | reverse | .[:$n] | .[]' "$WORK/source.jsonl" >> "$WORK/all.jsonl"
+            echo "  ${TOTAL} published release(s); syncing the newest ${LIMIT}."
+            if [[ "$BRANCH" == "$LATEST_FROM" ]]; then
+              if LATEST_JSON=$(api_get "https://api.github.com/repos/${SRC_SLUG}/releases/latest" 2>/dev/null); then
+                UP_LATEST=$(jq -r '.tag_name // empty' <<< "$LATEST_JSON")
+                if [[ -n "$UP_LATEST" ]]; then LATEST_DEST_TAG="${SRC_TAG_PREFIX}${UP_LATEST}"; fi
+              fi
+            fi
+          done < <(printf '%s\n' "$SOURCES_SPEC" | awk -F'|' '{ print $1 }')
+
+          git ls-remote --tags --refs origin | awk '{ sub(/^refs\/tags\//, "", $2); print $2 }' > "$DEST_TAGS_FILE"
+          gh api --paginate "repos/${DESTINATION_REPO}/releases?per_page=100" \
+            --jq '.[] | {tag_name, name, body, prerelease, assets: [.assets[].name]} | tojson' > "$DEST_RELEASES_FILE"
+
+          jq -s -c 'sort_by(.published) | .[]' "$WORK/all.jsonl" > "$WORK/ordered.jsonl"
+          TOTAL=$(wc -l < "$WORK/ordered.jsonl" | tr -d ' ')
+          INDEX=0
+          while IFS= read -r ITEM; do
+            INDEX=$((INDEX + 1))
+            ITEM_FILE="$WORK/items/${INDEX}.json"
+            printf '%s\n' "$ITEM" > "$ITEM_FILE"
+            LABEL=$(jq -r '.src + " " + .tag' "$ITEM_FILE")
+            echo "::group::[${INDEX}/${TOTAL}] ${LABEL}"
+            if ! bash "$GITSYNC_DIR/sync-one-release.sh" "$ITEM_FILE" < /dev/null; then
+              FAILED=$((FAILED + 1))
+              echo "::error::Release failed: ${LABEL} (the others continue; it is retried next run)"
+            fi
+            echo "::endgroup::"
+          done < "$WORK/ordered.jsonl"
+
+          if [[ -n "$LATEST_DEST_TAG" ]]; then
+            CURRENT_LATEST=$(gh api "repos/${DESTINATION_REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+            if [[ "$CURRENT_LATEST" != "$LATEST_DEST_TAG" ]] && gh release view "$LATEST_DEST_TAG" --repo "$DESTINATION_REPO" >/dev/null 2>&1; then
+              if gh release edit "$LATEST_DEST_TAG" --repo "$DESTINATION_REPO" --latest >/dev/null; then
+                echo "Latest badge -> ${LATEST_DEST_TAG}"
+              else
+                echo "::warning::Could not mark ${LATEST_DEST_TAG} as Latest."
+              fi
+            fi
+          fi
+
+          echo "Release sync finished: ${TOTAL} release(s) checked, ${FAILED} failure(s)."
+          if (( FAILED > 0 )); then exit 1; fi
+          GITSYNC_RELEASES
+
+          chmod +x "$GITSYNC_DIR"/*.sh
+          echo "Sync scripts ready in $GITSYNC_DIR"
+
+      - name: "Sync branch + tags: larp-nvidia <= larpcity/larp"
+        id: src_1
+        continue-on-error: true
+        shell: bash
+        run: bash "$GITSYNC_DIR/sync-source.sh" larp-nvidia < /dev/null
+
+      - name: Sync releases and assets (all sources, oldest first)
+        id: releases
+        continue-on-error: true
+        shell: bash
+        run: bash "$GITSYNC_DIR/sync-releases.sh" < /dev/null
+
+      - name: Result
+        if: always()
+        shell: bash
+        env:
+          OUTCOMES: "larp-nvidia=${{ steps.src_1.outcome }} releases=${{ steps.releases.outcome }}"
+        run: |
+          set -uo pipefail
+          FAILED=0
+          {
+            echo "### GitSync result"
+            echo
+            echo "| Part | Outcome |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for PAIR in $OUTCOMES; do
+            PART="${PAIR%%=*}"
+            OUTCOME="${PAIR#*=}"
+            echo "| \`${PART}\` | ${OUTCOME:-not run} |" >> "$GITHUB_STEP_SUMMARY"
+            printf '%-14s %s\n' "$PART" "${OUTCOME:-not run}"
+            if [[ "$OUTCOME" != "success" ]]; then FAILED=$((FAILED + 1)); fi
+          done
+          DEFAULT_BRANCH=$(gh api "repos/${DESTINATION_REPO}" --jq '.default_branch' 2>/dev/null || echo "?")
+          if [[ "$DEFAULT_BRANCH" != "$PRIMARY_BRANCH" ]]; then
+            echo "::warning::Default branch is '${DEFAULT_BRANCH}', expected '${PRIMARY_BRANCH}'. The schedule only runs from the default branch; run GitSync-Larp.ps1 again."
+          fi
+          if (( FAILED > 0 )); then
+            echo "::error::${FAILED} part(s) did not succeed. Open the failed step above for details."
+            exit 1
+          fi
+          echo "All parts succeeded."
